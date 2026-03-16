@@ -1,0 +1,9 @@
+{
+  "name": "fixlink-monorepo",
+  "version": "1.0.0",
+  "scripts": {
+    "build": "cd frontend && npm install && npm run build",
+    "start:backend": "python run.py",
+    "start:frontend": "cd frontend && npm run dev"
+  }
+}

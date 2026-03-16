@@ -1,0 +1,5 @@
+﻿8815a37 FixLink-1.02.000
+4e21483 major changes
+2a7751e Update styles, templates, and requirements; include MIT logo and temp CSS fixes
+6083dc7 Add Vercel deployment configuration
+dd8aed3 Update floor plans and initialize repo

@@ -1,6 +1,8 @@
 Flask
 Flask-SQLAlchemy
+python-dotenv
 Werkzeug
+Flask-CORS
 Pillow
 qrcode
 python-dotenv

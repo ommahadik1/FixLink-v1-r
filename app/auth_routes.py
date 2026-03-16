@@ -1,9 +1,10 @@
 """
-Authentication Routes Blueprint
+Authentication Routes Blueprint (JSON API)
 Handles unified login, signup, email verification, and password setup.
 """
 from functools import wraps
-from flask import Blueprint, render_template, request, jsonify, session, redirect, url_for, flash, current_app
+import os
+from flask import Blueprint, request, jsonify, session, redirect, current_app, url_for
 from werkzeug.security import generate_password_hash, check_password_hash
 from itsdangerous import URLSafeTimedSerializer
 from . import db
@@ -28,183 +29,144 @@ def confirm_verification_token(token, expiration=3600):
         return False
     return email
 
-
 def user_login_required(f):
-    """Decorator to require user login (reporter or admin)."""
+    """API Decorator to require user login (reporter or admin)."""
     @wraps(f)
     def decorated_function(*args, **kwargs):
         if 'user_id' not in session:
-            return redirect(url_for('auth.login'))
+            return jsonify({'success': False, 'error': 'Unauthorized', 'code': 'UNAUTHORIZED'}), 401
         return f(*args, **kwargs)
     return decorated_function
 
+def admin_required(f):
+    @wraps(f)
+    def decorated_function(*args, **kwargs):
+        if 'user_id' not in session or not session.get('is_admin'):
+            return jsonify({'success': False, 'error': 'Admin access required', 'code': 'FORBIDDEN'}), 403
+        return f(*args, **kwargs)
+    return decorated_function
 
-@auth_bp.route('/login', methods=['GET', 'POST'])
+@auth_bp.route('/api/auth/login', methods=['POST'])
 def login():
-    """Unified login for students and admins."""
-    if 'user_id' in session:
-        user = User.query.get(session['user_id'])
-        if user:
-            return redirect(url_for('admin.dashboard')) if user.is_admin else redirect(url_for('main.report_form'))
+    data = request.get_json() or request.form
+    email = data.get('email', '').strip()
+    password = data.get('password', '').strip()
+    
+    user = User.query.filter_by(email=email).first()
+    
+    if user and user.check_password(password):
+        if not user.is_verified:
+            return jsonify({'success': False, 'error': 'Please verify your email address before logging in.', 'code': 'UNVERIFIED'}), 400
             
-    if request.method == 'POST':
-        email = request.form.get('email', '').strip()
-        password = request.form.get('password', '').strip()
+        session['user_id'] = user.id
+        session['user_name'] = user.name
+        session['is_admin'] = user.is_admin
         
-        user = User.query.filter_by(email=email).first()
-        
-        if user and user.check_password(password):
-            if not user.is_verified:
-                flash('Please verify your email address before logging in.', 'warning')
-                return render_template('login.html')
-                
-            session['user_id'] = user.id
-            session['user_name'] = user.name
-            session['is_admin'] = user.is_admin
-            
-            if user.is_admin:
-                return redirect(url_for('admin.dashboard'))
-            else:
-                return redirect(url_for('main.report_form'))
-        else:
-            flash('Invalid email or password.', 'error')
-            
-    return render_template('login.html')
+        return jsonify({
+            'success': True,
+            'user': {
+                'id': user.id,
+                'name': user.name,
+                'email': user.email,
+                'is_admin': user.is_admin,
+                'profile_photo': user.profile_photo
+            }
+        })
+    else:
+        return jsonify({'success': False, 'error': 'Invalid email or password.', 'code': 'INVALID_CREDENTIALS'}), 401
 
-
-@auth_bp.route('/logout')
+@auth_bp.route('/api/auth/logout', methods=['POST'])
 def logout():
-    """Logout the current user."""
     session.clear()
-    flash('You have been logged out.', 'info')
-    return redirect(url_for('auth.login'))
+    return jsonify({'success': True, 'message': 'Logged out successfully.'})
 
-
-@auth_bp.route('/signup', methods=['GET', 'POST'])
+@auth_bp.route('/api/auth/signup', methods=['POST'])
 def signup():
-    """Student signup form demanding @mitwpu.edu.in email."""
-    if request.method == 'POST':
-        name = request.form.get('name', '').strip()
-        prn = request.form.get('prn', '').strip()
-        email = request.form.get('email', '').strip().lower()
+    data = request.get_json() or request.form
+    name = data.get('name', '').strip()
+    prn = data.get('prn', '').strip()
+    email = data.get('email', '').strip().lower()
+    
+    if not email.endswith('@mitwpu.edu.in'):
+        return jsonify({'success': False, 'error': 'You must use a valid @mitwpu.edu.in email address.'}), 400
         
-        if not email.endswith('@mitwpu.edu.in'):
-            flash('You must use a valid @mitwpu.edu.in email address.', 'error')
-            return render_template('signup.html', name=name, prn=prn, email=email)
-            
-        existing_user = User.query.filter_by(email=email).first()
-        if existing_user:
-            if existing_user.is_verified:
-                flash('This email is already registered and verified. Please log in.', 'warning')
-                return render_template('signup.html', name=name, prn=prn, email=email)
-            else:
-                # Account exists but not verified — refresh token and resend
-                token = generate_verification_token(email)
-                existing_user.verification_token = token
-                db.session.commit()
-                verification_link = url_for('auth.verify_email', token=token, _external=True)
-                email_sent = False
-                try:
-                    email_sent = send_verification_email(email, existing_user.name, verification_link)
-                except Exception as e:
-                    print(f"ERROR: Failed to send verification email: {e}")
-                return render_template(
-                    'signup_success.html',
-                    email=email,
-                    email_sent=email_sent,
-                    verification_link=verification_link
-                )
+    existing_user = User.query.filter_by(email=email).first()
+    if existing_user:
+        if existing_user.is_verified:
+            return jsonify({'success': False, 'error': 'This email is already registered and verified. Please log in.'}), 400
+        else:
+            token = generate_verification_token(email)
+            existing_user.verification_token = token
+            db.session.commit()
+            verification_link = url_for('auth.verify_email', token=token, _external=True)
+            try:
+                send_verification_email(email, existing_user.name, verification_link)
+            except Exception as e:
+                print(f"ERROR: Failed to send verification email: {e}")
+            return jsonify({'success': True, 'message': 'Verification email resent.'})
 
-        # Create new unverified user
-        token = generate_verification_token(email)
-        user = User(
-            name=name,
-            prn=prn,
-            email=email,
-            is_verified=False,
-            verification_token=token
-        )
-        db.session.add(user)
-        db.session.commit()
+    token = generate_verification_token(email)
+    user = User(
+        name=name,
+        prn=prn,
+        email=email,
+        is_verified=False,
+        verification_token=token
+    )
+    db.session.add(user)
+    db.session.commit()
 
-        # Send verification email — proceed to success page regardless of email outcome
-        verification_link = url_for('auth.verify_email', token=token, _external=True)
-        email_sent = False
-        try:
-            email_sent = send_verification_email(email, name, verification_link)
-        except Exception as e:
-            print(f"ERROR: Failed to send verification email: {e}")
+    verification_link = url_for('auth.verify_email', token=token, _external=True)
+    try:
+        send_verification_email(email, name, verification_link)
+    except Exception as e:
+        print(f"ERROR: Failed to send verification email: {e}")
 
-        return render_template(
-            'signup_success.html',
-            email=email,
-            email_sent=email_sent,
-            verification_link=verification_link
-        )
-        
-    return render_template('signup.html')
-
+    return jsonify({'success': True, 'message': 'Signup successful. Please check your email to verify your account.'})
 
 @auth_bp.route('/verify/<token>')
 def verify_email(token):
-    """Verify the email and direct user to setup their password."""
+    frontend_url = os.environ.get('FRONTEND_URL', 'http://localhost:5173')
     email = confirm_verification_token(token)
     if not email:
-        flash('The verification link is invalid or has expired.', 'error')
-        return redirect(url_for('auth.signup'))
+        return redirect(f"{frontend_url}/signup?error=invalid_token")
         
     user = User.query.filter_by(email=email).first()
     if not user:
-        flash('User not found.', 'error')
-        return redirect(url_for('auth.signup'))
+        return redirect(f"{frontend_url}/signup?error=user_not_found")
         
     if user.is_verified:
-        flash('Account already verified. Please login.', 'info')
-        return redirect(url_for('auth.login'))
+        return redirect(f"{frontend_url}/login?message=already_verified")
         
-    # Valid token, let them set password
-    session['setup_email'] = email
-    return redirect(url_for('auth.setup_password'))
+    return redirect(f"{frontend_url}/setup-password?token={token}")
 
-
-@auth_bp.route('/setup-password', methods=['GET', 'POST'])
+@auth_bp.route('/api/auth/setup-password', methods=['POST'])
 def setup_password():
-    """Form to establish a password after verification."""
-    email = session.get('setup_email')
+    data = request.get_json() or request.form
+    token = data.get('token')
+    password = data.get('password')
+    
+    email = confirm_verification_token(token)
     if not email:
-        flash('Session expired. Please use the verification link again.', 'error')
-        return redirect(url_for('auth.signup'))
+        return jsonify({'success': False, 'error': 'Invalid or expired token.'}), 400
         
-    if request.method == 'POST':
-        password = request.form.get('password')
-        confirm_password = request.form.get('confirm_password')
+    if not password or len(password) < 8:
+        return jsonify({'success': False, 'error': 'Password must be at least 8 characters long.'}), 400
         
-        if password != confirm_password:
-            flash('Passwords do not match.', 'error')
-            return render_template('setup_password.html')
-            
-        if len(password) < 8:
-            flash('Password must be at least 8 characters long.', 'error')
-            return render_template('setup_password.html')
-            
-        user = User.query.filter_by(email=email).first()
-        user.set_password(password)
-        user.is_verified = True
-        user.verification_token = None
-        db.session.commit()
+    user = User.query.filter_by(email=email).first()
+    if not user:
+        return jsonify({'success': False, 'error': 'User not found.'}), 404
         
-        # Clear setup session and redirect to login
-        session.pop('setup_email', None)
-        flash('Your password has been set! You can now log in.', 'success')
-        return redirect(url_for('auth.login'))
-        
-    return render_template('setup_password.html')
+    user.set_password(password)
+    user.is_verified = True
+    user.verification_token = None
+    db.session.commit()
+    
+    return jsonify({'success': True, 'message': 'Password set successfully.'})
 
-
-@auth_bp.route('/profile/upload-photo', methods=['POST'])
+@auth_bp.route('/api/auth/profile/upload-photo', methods=['POST'])
 @user_login_required
 def upload_profile_photo():
-    """Upload or update user profile photo."""
     import os
     from werkzeug.utils import secure_filename
     from datetime import datetime
@@ -226,13 +188,11 @@ def upload_profile_photo():
 
     user = User.query.get(session['user_id'])
 
-    # Delete old photo if it exists
     if user.profile_photo:
         old_path = os.path.join(current_app.config['UPLOAD_FOLDER'], user.profile_photo)
         if os.path.exists(old_path):
             os.remove(old_path)
 
-    # Save new photo
     filename = secure_filename(file.filename)
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
     filename = f"profile_{user.id}_{timestamp}_{filename}"
@@ -244,11 +204,9 @@ def upload_profile_photo():
 
     return jsonify({'success': True, 'photo_url': f"/static/uploads/{filename}"})
 
-
-@auth_bp.route('/profile/remove-photo', methods=['POST'])
+@auth_bp.route('/api/auth/profile/remove-photo', methods=['POST'])
 @user_login_required
 def remove_profile_photo():
-    """Remove user profile photo."""
     import os
     user = User.query.get(session['user_id'])
     if user.profile_photo:
@@ -259,74 +217,67 @@ def remove_profile_photo():
         db.session.commit()
     return jsonify({'success': True})
 
-
-@auth_bp.route('/forgot-password', methods=['GET', 'POST'])
+@auth_bp.route('/api/auth/forgot-password', methods=['POST'])
 def forgot_password():
-    """Send a password reset email."""
-    if request.method == 'POST':
-        email = request.form.get('email', '').strip().lower()
-        user = User.query.filter_by(email=email).first()
+    data = request.get_json() or request.form
+    email = data.get('email', '').strip().lower()
+    user = User.query.filter_by(email=email).first()
 
-        # Always show the same message to avoid user enumeration
-        if user and user.is_verified:
-            token = generate_verification_token(email)
-            user.verification_token = token
-            db.session.commit()
-            reset_link = url_for('auth.reset_password', token=token, _external=True)
-            email_sent = False
-            try:
-                email_sent = send_password_reset_email(email, user.name, reset_link)
-            except Exception as e:
-                print(f'ERROR sending reset email: {e}')
+    if user and user.is_verified:
+        token = generate_verification_token(email)
+        user.verification_token = token
+        db.session.commit()
+        reset_link = url_for('auth.reset_password', token=token, _external=True)
+        try:
+            send_password_reset_email(email, user.name, reset_link)
+        except Exception as e:
+            print(f'ERROR sending reset email: {e}')
 
-            return render_template(
-                'forgot_password_sent.html',
-                email=email,
-                email_sent=email_sent,
-                reset_link=reset_link
-            )
-        else:
-            # No account or unverified — show a generic sent page anyway
-            return render_template(
-                'forgot_password_sent.html',
-                email=email,
-                email_sent=False,
-                reset_link=None
-            )
+    return jsonify({'success': True, 'message': 'If an account with that email exists, we have sent a password reset link.'})
 
-    return render_template('forgot_password.html')
-
-
-@auth_bp.route('/reset-password/<token>', methods=['GET', 'POST'])
+@auth_bp.route('/reset-password/<token>')
 def reset_password(token):
-    """Verify token and allow the user to set a new password."""
+    frontend_url = os.environ.get('FRONTEND_URL', 'http://localhost:5173')
     email = confirm_verification_token(token)
     if not email:
-        flash('The reset link is invalid or has expired.', 'error')
-        return redirect(url_for('auth.forgot_password'))
+        return redirect(f"{frontend_url}/forgot-password?error=invalid_token")
+    return redirect(f"{frontend_url}/reset-password?token={token}")
+
+@auth_bp.route('/api/auth/reset-password', methods=['POST'])
+def do_reset_password():
+    data = request.get_json() or request.form
+    token = data.get('token')
+    password = data.get('password')
+    
+    email = confirm_verification_token(token)
+    if not email:
+        return jsonify({'success': False, 'error': 'Invalid or expired reset token.'}), 400
 
     user = User.query.filter_by(email=email).first()
     if not user:
-        flash('Account not found.', 'error')
-        return redirect(url_for('auth.forgot_password'))
+        return jsonify({'success': False, 'error': 'Account not found.'}), 404
 
-    if request.method == 'POST':
-        password = request.form.get('password', '')
-        confirm  = request.form.get('confirm_password', '')
+    if not password or len(password) < 8:
+        return jsonify({'success': False, 'error': 'Password must be at least 8 characters.'}), 400
 
-        if password != confirm:
-            flash('Passwords do not match.', 'error')
-            return render_template('reset_password.html', token=token)
+    user.set_password(password)
+    user.verification_token = None
+    user.is_verified = True
+    db.session.commit()
+    return jsonify({'success': True, 'message': 'Password reset successfully. You can now log in.'})
 
-        if len(password) < 8:
-            flash('Password must be at least 8 characters.', 'error')
-            return render_template('reset_password.html', token=token)
-
-        user.set_password(password)
-        user.verification_token = None
-        user.is_verified = True
-        db.session.commit()
-        flash('Password reset successfully! You can now log in.', 'success')
-        return redirect(url_for('auth.login'))
-
-    return render_template('reset_password.html', token=token)
+@auth_bp.route('/api/auth/me', methods=['GET'])
+@user_login_required
+def get_me():
+    user = User.query.get(session['user_id'])
+    return jsonify({
+        'success': True,
+        'user': {
+            'id': user.id,
+            'name': user.name,
+            'email': user.email,
+            'prn': user.prn or 'Admin',
+            'is_admin': user.is_admin,
+            'photo_url': f"/static/uploads/{user.profile_photo}" if user.profile_photo else None
+        }
+    })

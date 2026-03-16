@@ -6,6 +6,7 @@ import os
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from dotenv import load_dotenv
+from flask_cors import CORS
 
 # Load environment variables from .env file
 load_dotenv()
@@ -18,6 +19,9 @@ def create_app(config_name=None):
     app = Flask(__name__, 
                 template_folder='templates',
                 static_folder='static')
+    
+    # Enable CORS for the React frontend, allowing credentials
+    CORS(app, supports_credentials=True)
     
     # Configuration — all secrets come from .env
     app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'change-me-in-production')
@@ -40,7 +44,7 @@ def create_app(config_name=None):
     from .auth_routes import auth_bp
     
     app.register_blueprint(main_bp)
-    app.register_blueprint(admin_bp, url_prefix='/admin')
+    app.register_blueprint(admin_bp, url_prefix='/api/admin')
     app.register_blueprint(auth_bp)
     
     # Create database tables

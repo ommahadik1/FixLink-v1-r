@@ -1,9 +1,9 @@
 """
-Admin Routes Blueprint - Maintenance Dashboard
+Admin Routes Blueprint - Maintenance Dashboard (JSON API)
 """
 from functools import wraps
 from datetime import datetime
-from flask import Blueprint, render_template, request, jsonify, session, redirect, url_for, flash
+from flask import Blueprint, request, jsonify, session
 from sqlalchemy import or_
 from . import db
 from .models import Building, Floor, Room, Asset, Ticket
@@ -16,13 +16,12 @@ def admin_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
         if 'user_id' not in session or not session.get('is_admin'):
-            flash('Admin access required.', 'error')
-            return redirect(url_for('auth.login'))
+            return jsonify({'success': False, 'error': 'Admin access required.', 'code': 'FORBIDDEN'}), 403
         return f(*args, **kwargs)
     return decorated_function
 
 
-@admin_bp.route('/')
+@admin_bp.route('/dashboard', methods=['GET'])
 @admin_required
 def dashboard():
     """Admin dashboard - view tickets and statistics."""
@@ -64,16 +63,16 @@ def dashboard():
     floors = []
     if vyas:
         floors = Floor.query.filter_by(building_id=vyas.id).order_by(Floor.level).all()
-    
-    return render_template('admin.html',
-                         tickets=tickets,
-                         stats=stats,
-                         floors=floors,
-                         status_filter=status_filter,
-                         floor_filter=floor_filter)
+        
+    return jsonify({
+        'success': True,
+        'tickets': [t.to_dict() for t in tickets],
+        'stats': stats,
+        'floors': [f.to_dict() for f in floors]
+    })
 
 
-@admin_bp.route('/map')
+@admin_bp.route('/map', methods=['GET'])
 @admin_required
 def status_map():
     """Visual status map showing all floors with room status."""
@@ -96,14 +95,21 @@ def status_map():
         
         if selected_floor:
             rooms = Room.query.filter_by(floor_id=selected_floor.id).all()
-    
-    return render_template('status_map.html',
-                         floors=floors,
-                         selected_floor=selected_floor,
-                         rooms=rooms)
+            
+    return jsonify({
+        'success': True,
+        'floors': [f.to_dict() for f in floors],
+        'selected_floor': selected_floor.to_dict() if selected_floor else None,
+        'rooms': [{
+            **r.to_dict(),
+            'status': r.status,
+            'has_open_tickets': r.has_open_tickets,
+            'has_broken_assets': r.has_broken_assets
+        } for r in rooms]
+    })
 
 
-@admin_bp.route('/history')
+@admin_bp.route('/history', methods=['GET'])
 @admin_required
 def history():
     """Admin history page - view fixed tickets with search filtering."""
@@ -125,9 +131,10 @@ def history():
     # Order by fixed date descending
     tickets = query.order_by(Ticket.fixed_at.desc(), Ticket.created_at.desc()).all()
     
-    return render_template('admin_history.html', 
-                         tickets=tickets, 
-                         search_query=search_query)
+    return jsonify({
+        'success': True,
+        'tickets': [t.to_dict() for t in tickets]
+    })
 
 
 @admin_bp.route('/tickets/<int:ticket_id>/update-status', methods=['POST'])
@@ -155,8 +162,10 @@ def update_ticket_status(ticket_id):
         
         db.session.commit()
         
-        # Trigger EmailJS notification for ticket update
-        send_ticket_email(ticket, action=new_status)
+        try:
+            send_ticket_email(ticket, action=new_status)
+        except Exception as e:
+            print(f"Failed to send email: {e}")
         
         return jsonify({
             'success': True,
@@ -170,7 +179,7 @@ def update_ticket_status(ticket_id):
         return jsonify({'success': False, 'error': str(e)}), 500
 
 
-@admin_bp.route('/ticket/<int:ticket_id>')
+@admin_bp.route('/ticket/<int:ticket_id>', methods=['GET'])
 @admin_required
 def get_ticket_detail(ticket_id):
     """Get ticket details for modal (AJAX)."""
@@ -181,7 +190,7 @@ def get_ticket_detail(ticket_id):
     })
 
 
-@admin_bp.route('/floor-data/<int:floor_id>')
+@admin_bp.route('/floor-data/<int:floor_id>', methods=['GET'])
 @admin_required
 def get_floor_data(floor_id):
     """Get floor data with room statuses for map (AJAX)."""
@@ -199,3 +208,29 @@ def get_floor_data(floor_id):
         } for room in rooms]
     })
 
+
+@admin_bp.route('/tickets/<int:ticket_id>/delete', methods=['POST', 'DELETE'])
+@admin_required
+def delete_ticket(ticket_id):
+    """Delete a ticket (AJAX endpoint)."""
+    ticket = Ticket.query.get_or_404(ticket_id)
+    try:
+        # Delete associated image if it exists
+        if ticket.image_filename:
+            import os
+            from flask import current_app
+            file_path = os.path.join(current_app.root_path, 'static', 'uploads', ticket.image_filename)
+            if os.path.exists(file_path):
+                os.remove(file_path)
+                
+        db.session.delete(ticket)
+        db.session.commit()
+        
+        return jsonify({
+            'success': True,
+            'message': f'Ticket #{ticket.id} deleted successfully'
+        })
+        
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'success': False, 'error': str(e)}), 500
